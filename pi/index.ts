@@ -28,6 +28,10 @@ interface PacerConfig {
 	timeZone?: string;
 	/** Restore an active timer from the session file after a restart / resume / reload. */
 	restoreOnStartup: boolean;
+	/** Hand the timer over to the next session on /new, /resume and /fork, so it follows the process instead of one session. */
+	carryAcrossSessions: boolean;
+	/** Seconds to wait for an in-flight decision before handing the timer over. */
+	handoffTimeout: number;
 	/** Log file path. Defaults to pacing-agent.log next to the config file (or next to index.ts). Empty string disables logging. */
 	logFile?: string;
 	pacer: {
@@ -42,6 +46,8 @@ const DEFAULT_CONFIG: PacerConfig = {
 	llmTimeout: 180,
 	maxTokens: 512,
 	restoreOnStartup: true,
+	carryAcrossSessions: false,
+	handoffTimeout: 20,
 	pacer: {
 		durationMin: 300,
 		durationMax: 28800,
@@ -305,6 +311,13 @@ interface Job {
 }
 
 const STATE_ENTRY = "pacing-agent-timer";
+type SavedTimer = Record<string, unknown>;
+
+// Extensions are rebuilt on every session switch, so the timer is handed over through a
+// process-wide slot: set in session_shutdown, taken in the next session_start.
+const HANDOFF_KEY = Symbol.for("pacing-agent.handoff");
+const CARRY_REASONS = new Set(["new", "resume", "fork"]);
+const handoffSlot = globalThis as unknown as Record<symbol, SavedTimer | undefined>;
 // setTimeout overflows above 2^31-1 ms (~24.8 days); long waits are re-armed in chunks.
 const MAX_TIMEOUT_MS = 2_147_000_000;
 
@@ -317,6 +330,7 @@ class AgentPacer {
 	// Keep only the latest pending context; an in-flight request is not interrupted.
 	private pending: Job | null = null;
 	private running = false;
+	private draining: Promise<void> | null = null;
 	private abort: AbortController | null = null;
 
 	constructor(
@@ -329,17 +343,36 @@ class AgentPacer {
 
 	// --- session lifecycle -------------------------------------------------
 
-	attach(ctx: ExtensionContext, reason: string) {
+	/**
+	 * `handoff` is the timer state passed over from the previous session (carryAcrossSessions).
+	 * When present it is authoritative, even if inactive: it replaces whatever the new session saved.
+	 */
+	attach(ctx: ExtensionContext, reason: string, handoff?: SavedTimer) {
 		this.ctx = ctx;
+		if (handoff) {
+			if (this.restore(ctx, handoff)) {
+				this.log("INFO", `Pacer timer handed over (reason=${reason}), ending at ${this.status.ending?.toISOString()}`);
+			}
+			// Record the handed-over state in this session, so a later restart restores it from here.
+			this.persist();
+			return;
+		}
 		if (!this.config.restoreOnStartup || reason === "new" || reason === "fork") return;
 
-		let saved: Record<string, unknown> | undefined;
+		let saved: SavedTimer | undefined;
 		for (const entry of ctx.sessionManager.getBranch()) {
 			if (entry.type === "custom" && entry.customType === STATE_ENTRY) {
-				saved = entry.data as Record<string, unknown>;
+				saved = entry.data as SavedTimer;
 			}
 		}
-		if (!saved?.active || typeof saved.ending !== "string" || typeof saved.starting !== "string") return;
+		if (saved && this.restore(ctx, saved)) {
+			this.log("INFO", `Restored pacer timer ending at ${this.status.ending?.toISOString()}`);
+		}
+	}
+
+	/** Re-arm an active saved timer in the current session. Returns false if `saved` holds no active timer. */
+	private restore(ctx: ExtensionContext, saved: SavedTimer): boolean {
+		if (!saved.active || typeof saved.ending !== "string" || typeof saved.starting !== "string") return false;
 
 		const ending = new Date(saved.ending);
 		this.status = {
@@ -352,7 +385,42 @@ class AgentPacer {
 		};
 		// An overdue timer fires shortly after startup instead of being dropped.
 		this.arm(ending.getTime() < Date.now() ? new Date(Date.now() + 5_000) : ending);
-		this.log("INFO", `Restored pacer timer ending at ${ending.toISOString()}`);
+		return true;
+	}
+
+	/**
+	 * Wait for queued and in-flight decisions to finish, up to `ms`. On timeout the request is
+	 * aborted and the current timer stands. Never throws, so it cannot block a session switch.
+	 */
+	async settle(ms: number) {
+		if (!this.running || !this.draining) return;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const timedOut = await Promise.race([
+			this.draining.then(
+				() => false,
+				() => false,
+			),
+			new Promise<boolean>((resolve) => {
+				timer = setTimeout(() => resolve(true), ms);
+			}),
+		]);
+		clearTimeout(timer);
+		if (timedOut) {
+			this.pending = null;
+			this.abort?.abort();
+			this.log("WARNING", `Pacer decision still running after ${ms / 1000}s; handing over the current timer`);
+		}
+	}
+
+	/** Serializable timer state, as written to the session. */
+	snapshot(): SavedTimer {
+		return {
+			active: this.status.active,
+			updated: this.status.updated?.toISOString() ?? null,
+			starting: this.status.starting?.toISOString() ?? null,
+			duration: this.status.duration,
+			ending: this.status.ending?.toISOString() ?? null,
+		};
 	}
 
 	detach() {
@@ -373,7 +441,7 @@ class AgentPacer {
 			msgs: recentMessages(ctx, this.config),
 			session: ctx.sessionManager.getSessionId(),
 		};
-		if (!this.running) void this.drain();
+		if (!this.running) this.draining = this.drain();
 	}
 
 	private async drain() {
@@ -563,13 +631,7 @@ class AgentPacer {
 
 	private persist() {
 		try {
-			this.pi.appendEntry(STATE_ENTRY, {
-				active: this.status.active,
-				updated: this.status.updated?.toISOString() ?? null,
-				starting: this.status.starting?.toISOString() ?? null,
-				duration: this.status.duration,
-				ending: this.status.ending?.toISOString() ?? null,
-			});
+			this.pi.appendEntry(STATE_ENTRY, this.snapshot());
 		} catch (err) {
 			this.log("WARNING", "Could not persist pacer state", err);
 		}
@@ -609,7 +671,13 @@ export default function (pi: ExtensionAPI) {
 	pi.on("session_start", async (event, ctx) => {
 		// Print mode exits after one prompt; there is nobody to reach out to.
 		if (ctx.mode === "print") return;
-		pacer.attach(ctx, event.reason);
+		let handoff: SavedTimer | undefined;
+		if (config.carryAcrossSessions) {
+			handoff = handoffSlot[HANDOFF_KEY];
+			delete handoffSlot[HANDOFF_KEY];
+			if (!CARRY_REASONS.has(event.reason)) handoff = undefined;
+		}
+		pacer.attach(ctx, event.reason, handoff);
 		log("INFO", `Pacing Agent attached (reason=${event.reason}, mode=${ctx.mode}, config=${configPath ?? "defaults"})`);
 	});
 
@@ -618,7 +686,16 @@ export default function (pi: ExtensionAPI) {
 		pacer.put(ctx);
 	});
 
-	pi.on("session_shutdown", async () => {
+	pi.on("session_shutdown", async (event) => {
+		if (config.carryAcrossSessions && CARRY_REASONS.has(event.reason)) {
+			// On failure or timeout the timer as it stood is handed over unchanged.
+			try {
+				await pacer.settle(config.handoffTimeout * 1000);
+			} catch (err) {
+				log("ERROR", "Waiting for the pacer before handoff failed", err);
+			}
+			handoffSlot[HANDOFF_KEY] = pacer.snapshot();
+		}
 		pacer.detach();
 	});
 

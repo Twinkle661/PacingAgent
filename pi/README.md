@@ -64,6 +64,8 @@ See [`config.example.json`](config.example.json). Every key is optional. The log
 | `maxTokens` | `512` | Output cap for the background request |
 | `debug` | `false` | Ask for a `reason` in the decision and write DEBUG lines to the log |
 | `restoreOnStartup` | `true` | Restore an active timer from the session file on startup, resume and reload |
+| `carryAcrossSessions` | `false` | Hand the timer over to the next session on `/new`, `/resume` and `/fork` (TUI and RPC alike), so it follows the process instead of staying with one session. See [Session scope](#differences-from-the-hermes-version) |
+| `handoffTimeout` | `20` | With `carryAcrossSessions`, seconds a session switch waits for an in-flight decision before handing over the timer as it stands |
 | `logFile` | `pacing-agent.log` beside the config file in use (beside `index.ts` if there is none) | Log file; `""` disables logging |
 
 Restart pi (or `/reload`) after changing the config. Credentials come from pi's normal auth; none go in this file.
@@ -77,6 +79,7 @@ The `/pacing` command shows the current timer.
 - **Hook:** `agent_settled` instead of `post_llm_call`.
 - **Structured output:** a tool call with constrained sampling (`strict: "prefer"`) instead of `complete_structured`. The result is validated and `delay_seconds` is clamped to the configured range.
 - **Session scope:** one pi process runs one session at a time, so the timer belongs to that session. It is cleared on `/new`, `/resume`, `/fork`, `/reload` and quit, and a notification is skipped if the session has changed.
+  With `carryAcrossSessions: true`, the timer follows the process instead: on `/new`, `/resume` and `/fork` (or the RPC `new_session`, `switch_session` and `fork` commands) it is handed to the next session, keeps its original deadline and is recorded there. The handed-over state wins over anything the resumed session had saved, including "no timer". If a decision is still running, the switch waits for it, up to `handoffTimeout` seconds; on timeout or error the request is dropped and the timer passes over as it stood. Handoff lives in memory: if pi exits after `/new` before the new session has any messages, that session is never written to disk and the timer survives only in the previous session file.
 - **Persistence:** each timer change is written to the session as a custom entry (`pacing-agent-timer`, not sent to the LLM). On restart the timer is restored; a timer that ran out while pi was down fires about 5 seconds after startup.
 - **Time:** the pacer sees times with a UTC offset, weekday and zone, e.g. `2026-11-21T14:38:05+00:00 (Sat, Europe/London)`, and each recent message carries its own timestamp.
 - **Logging:** goes to a file, never stdout, because stdout is the protocol channel in RPC mode.

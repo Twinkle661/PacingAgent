@@ -5,6 +5,8 @@
   "llmTimeout": 180,
   "maxTokens": 512,
   "restoreOnStartup": true,
+  "carryAcrossSessions": false,
+  "handoffTimeout": 20,
   "pacer": {
     "durationMin": 300,
     "durationMax": 28800,
