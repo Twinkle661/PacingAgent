@@ -1,2 +1,2 @@
-pi/config.json
-pi/*.log
+config.json
+*.log
