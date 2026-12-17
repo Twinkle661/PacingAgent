@@ -69,7 +69,7 @@ See [`config.example.json`](config.example.json). Every key is optional. The log
 | `carryAcrossSessions` | `false` | Hand the timer over to the next session on `/new`, `/resume` and `/fork` (TUI and RPC alike), so it follows the process instead of staying with one session. See [Session scope](#design-notes) |
 | `handoffTimeout` | `20` | With `carryAcrossSessions`, seconds a session switch waits for an in-flight decision before handing over the timer as it stands |
 | `logFile` | `pacing-agent.log` beside the config file in use (beside `index.ts` if there is none) | Log file; `""` disables logging |
-| `logMaxLines` | `1000` | Lines kept in the log, newest first; older lines are dropped. `0` keeps everything |
+| `logMaxLines` | `1000` | Lines kept in the log; once it grows about 10% past this, the oldest lines are cut. `0` keeps everything |
 
 Restart pi (or `/reload`) after changing the config. Credentials come from pi's normal auth; none go in this file.
 
@@ -85,7 +85,7 @@ The `/pacing` command shows the current timer.
   With `carryAcrossSessions: true`, the timer follows the process instead: on `/new`, `/resume` and `/fork` (or the RPC `new_session`, `switch_session` and `fork` commands) it is handed to the next session, keeps its original deadline and is recorded there. The handed-over state wins over anything the resumed session had saved, including "no timer". If a decision is still running, the switch waits for it, up to `handoffTimeout` seconds; on timeout or error the request is dropped and the timer passes over as it stood. Handoff lives in memory: if pi exits after `/new` before the new session has any messages, that session is never written to disk and the timer survives only in the previous session file.
 - **Persistence:** each timer change is written to the session as a custom entry (`pacing-agent-timer`, not sent to the LLM). On restart the timer is restored; a timer that ran out while pi was down fires about 5 seconds after startup.
 - **Time:** the pacer sees times with a UTC offset, weekday and zone, e.g. `2026-11-21T14:38:05+00:00 (Sat, Europe/London)`, and each recent message carries its own timestamp.
-- **Logging:** goes to a file, never stdout, because stdout is the protocol channel in RPC mode. Newest entries are on top and the file is capped at `logMaxLines`; each entry rewrites the file (via a temp file and rename), so don't point several pi processes at the same log file.
+- **Logging:** goes to a file, never stdout, because stdout is the protocol channel in RPC mode. Trimming to `logMaxLines` rewrites the file in place, so `tail -f` keeps working.
 - **Modes:** active in TUI, RPC and JSON modes; disabled in print mode (`-p`).
 
 ## Notes
