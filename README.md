@@ -59,14 +59,14 @@ See [`config.example.json`](config.example.json). Every key is optional. The log
 | --- | --- | --- |
 | `model.provider` / `model.id` | session's active model | Background model for timing decisions (any model pi knows, including providers in `models.json`) |
 | `timeZone` | system zone | IANA zone for clock times shown to the pacer and in notifications. Set this in Docker, where the system zone is often UTC |
-| `pacer.durationMin` | `300` | Minimum delay per decision, in seconds |
-| `pacer.durationMax` | `28800` | Maximum delay per decision, in seconds |
+| `pacer.durationMin` | `900` | Minimum delay per decision, in seconds |
+| `pacer.durationMax` | `50400` | Maximum delay per decision, in seconds |
 | `pacer.recentMessages` | `8` | Recent user/assistant messages reviewed per decision |
 | `llmTimeout` | `180` | Background request timeout, in seconds |
-| `maxTokens` | `512` | Output cap for the background request |
+| `maxTokens` | `8192` | Output cap for the background request. Thinking output counts toward it, so the default leaves room for reasoning models |
 | `restoreOnStartup` | `true` | Restore an active timer from the session file on startup, resume and reload |
-| `carryAcrossSessions` | `false` | Hand the timer over to the next session on `/new`, `/resume` and `/fork` (TUI and RPC alike), so it follows the process instead of staying with one session. See [Session scope](#design-notes) |
-| `handoffTimeout` | `20` | With `carryAcrossSessions`, seconds a session switch waits for an in-flight decision before handing over the timer as it stands |
+| `carryAcrossSessions` | `true` | Hand the timer over to the next session on `/new`, `/resume` and `/fork` (TUI and RPC alike), so it follows the process instead of staying with one session. See [Session scope](#design-notes) |
+| `handoffTimeout` | `30` | With `carryAcrossSessions`, seconds a session switch waits for an in-flight decision before handing over the timer as it stands |
 | `logFile` | `pacing-agent.log` beside the config file in use (beside `index.ts` if there is none) | Log file; `""` disables logging |
 | `logMaxLines` | `1000` | Lines kept in the log; once it grows about 10% past this, the oldest lines are cut. `0` keeps everything |
 
