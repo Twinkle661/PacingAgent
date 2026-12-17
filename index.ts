@@ -5,7 +5,7 @@
  * should get its next opportunity to reach out. When the timer fires, a
  * "[Time Passed: ...]" user message is sent, which starts a new turn.
  *
- * Port of the Hermes plugin in ../hermes-agent.
+ * Originally ported from the Hermes plugin (archived at tag hermes-v0.1.0).
  */
 
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
