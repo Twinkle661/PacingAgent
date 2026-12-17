@@ -20,7 +20,6 @@ import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil
 interface PacerConfig {
 	/** Background model used for timing decisions. Falls back to the session's active model. */
 	model?: { provider: string; id: string };
-	debug: boolean;
 	/** Seconds. */
 	llmTimeout: number;
 	maxTokens: number;
@@ -44,7 +43,6 @@ interface PacerConfig {
 }
 
 const DEFAULT_CONFIG: PacerConfig = {
-	debug: false,
 	llmTimeout: 180,
 	maxTokens: 512,
 	restoreOnStartup: true,
@@ -115,7 +113,6 @@ function makeLogWriter(file: string, maxLines: number) {
 function makeLogger(config: PacerConfig) {
 	const write = config.logFile ? makeLogWriter(config.logFile, config.logMaxLines) : undefined;
 	return (level: Level, msg: string, err?: unknown) => {
-		if (level === "DEBUG" && !config.debug) return;
 		if (!write) return;
 		let line = `${new Date().toISOString()} - ${level} - ${msg}`;
 		if (err !== undefined) line += ` :: ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`;
@@ -190,11 +187,11 @@ Messages matching '[Time Passed: it is ... now.]' are automated timer notificati
 TIMER ACTIONS
 - start: Schedule from the triggering message's time, replacing any existing timer. Use this when no timer is active, or when a new interval is needed.
 - postpone: Add delay_seconds to the existing scheduled ending, not to the current time. Only use this when a timer is active and an extension of that deadline is intended. To schedule a fresh interval instead, use start.
-- keep: Leave the timer unchanged; an inactive timer stays inactive. Prefer this when the existing deadline remains appropriate. Do not reset a timer merely because another message arrived.
+- keep: Leave the timer, and its recorded reason, unchanged; an inactive timer stays inactive. Check the existing timer's reason against the recent messages: if what it was set for still holds and the deadline still suits it, keep. Do not reset a timer merely because another message arrived. If that reason no longer holds, or new context calls for a different moment, use start, postpone or cancel instead.
 - cancel: Remove the timer when proactive contact is unwanted or clearly inappropriate. Ordinary absence or lack of a concrete task is not enough.
 
 OUTPUT
-Respond only by calling the ${DECISION_TOOL} tool exactly once; do not write any other text. delay_seconds must be an integer between ${minimum} and ${maximum}, inclusive. For start it is the new interval; for postpone it is the added interval. For keep and cancel, set delay_seconds to ${minimum}; it is ignored. If the tool requests reason, briefly state the contextual basis for the action and timing. Do not add fields that the tool does not request.`;
+Respond only by calling the ${DECISION_TOOL} tool exactly once; do not write any other text. delay_seconds must be an integer between ${minimum} and ${maximum}, inclusive. For start it is the new interval; for postpone it is the added interval. For keep and cancel, set delay_seconds to ${minimum}; it is ignored. In reason, briefly state what the timer is for and why this timing: for start and postpone it is stored with the timer and shown to later decisions as the existing timer's reason, so name the concrete purpose or expected moment (for example "check in after dinner, expected around 19:00"). For keep and cancel, state why. Do not add fields that the tool does not request.`;
 	},
 
 	requestContext(msgs: RecentMessage[], msgTime: string | null, timerStatus: unknown): string {
@@ -233,14 +230,15 @@ function makePacerSchema(config: PacerConfig) {
 				minimum: config.pacer.durationMin,
 				maximum: config.pacer.durationMax,
 			},
+			reason: {
+				type: "string",
+				description:
+					"What the timer is for and why this timing. Stored with the timer on start and postpone, and shown to later decisions.",
+			},
 		},
-		required: ["action", "delay_seconds"],
+		required: ["action", "delay_seconds", "reason"],
 		additionalProperties: false,
 	};
-	if (config.debug) {
-		schema.properties.reason = { type: "string" };
-		schema.required.push("reason");
-	}
 	return schema;
 }
 
@@ -248,7 +246,7 @@ type Action = "start" | "postpone" | "cancel" | "keep";
 interface PacingDecision {
 	action: Action;
 	delay_seconds: number;
-	reason?: string;
+	reason: string;
 }
 
 function validateDecision(raw: unknown, config: PacerConfig): PacingDecision {
@@ -264,7 +262,8 @@ function validateDecision(raw: unknown, config: PacerConfig): PacingDecision {
 	return {
 		action: r.action as Action,
 		delay_seconds: delay,
-		reason: typeof r.reason === "string" ? r.reason : undefined,
+		// Missing reasons are tolerated: the decision itself still stands.
+		reason: typeof r.reason === "string" ? r.reason.trim() : "",
 	};
 }
 
@@ -316,6 +315,8 @@ interface TimerStatus {
 	starting: Date | null;
 	duration: number;
 	ending: Date | null;
+	/** Why the current timer was set, from the start/postpone decision that set it. */
+	reason: string | null;
 }
 
 const emptyStatus = (): TimerStatus => ({
@@ -325,6 +326,7 @@ const emptyStatus = (): TimerStatus => ({
 	starting: null,
 	duration: 0,
 	ending: null,
+	reason: null,
 });
 
 interface Job {
@@ -405,6 +407,7 @@ class AgentPacer {
 			starting: new Date(saved.starting),
 			duration: Number(saved.duration) || 0,
 			ending,
+			reason: typeof saved.reason === "string" && saved.reason ? saved.reason : null,
 		};
 		// An overdue timer fires shortly after startup instead of being dropped.
 		this.arm(ending.getTime() < Date.now() ? new Date(Date.now() + 5_000) : ending);
@@ -443,6 +446,7 @@ class AgentPacer {
 			starting: this.status.starting?.toISOString() ?? null,
 			duration: this.status.duration,
 			ending: this.status.ending?.toISOString() ?? null,
+			reason: this.status.reason,
 		};
 	}
 
@@ -571,6 +575,7 @@ class AgentPacer {
 			starting: formatLocal(this.status.starting, tz),
 			duration: this.status.duration,
 			ending: formatLocal(this.status.ending, tz),
+			reason: this.status.reason,
 		};
 	}
 
@@ -613,13 +618,13 @@ class AgentPacer {
 			return;
 		}
 
-		this.start(duration, start, ending, session);
+		this.start(duration, start, ending, session, pacing.reason || null);
 		this.persist();
 	}
 
-	private start(duration: number, start: Date, ending: Date, session: string) {
+	private start(duration: number, start: Date, ending: Date, session: string, reason: string | null) {
 		this.cancel();
-		this.status = { ...this.status, active: true, starting: start, duration, ending, session };
+		this.status = { ...this.status, active: true, starting: start, duration, ending, session, reason };
 		// Anchored to the triggering message, so model latency adds no extra delay.
 		this.arm(ending);
 		this.log("INFO", `Pacer timer scheduled: duration=${duration}s, ending=${ending.toISOString()}`);
@@ -649,7 +654,15 @@ class AgentPacer {
 
 	private cancel() {
 		this.clearTimer();
-		this.status = { ...this.status, active: false, starting: null, duration: 0, ending: null, session: null };
+		this.status = {
+			...this.status,
+			active: false,
+			starting: null,
+			duration: 0,
+			ending: null,
+			session: null,
+			reason: null,
+		};
 	}
 
 	private persist() {
@@ -726,7 +739,9 @@ export default function (pi: ExtensionAPI) {
 		description: "Show the Pacing Agent timer status",
 		handler: async (_args, ctx) => {
 			const s = pacer.statusForPrompt();
-			const text = s.active ? `Pacer timer active, ends ${s.ending}` : "Pacer timer inactive";
+			const text = s.active
+				? `Pacer timer active, ends ${s.ending}${s.reason ? ` — ${s.reason}` : ""}`
+				: "Pacer timer inactive";
 			if (ctx.hasUI) ctx.ui.notify(text, "info");
 		},
 	});

@@ -1,7 +1,6 @@
 {
   "model": { "provider": "<your-provider>", "id": "<your-model-id>" },
   "timeZone": "Europe/London",
-  "debug": false,
   "llmTimeout": 180,
   "maxTokens": 512,
   "restoreOnStartup": true,

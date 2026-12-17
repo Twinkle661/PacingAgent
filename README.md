@@ -7,7 +7,7 @@ A [pi](https://github.com/badlogic/pi-mono) extension: LLM-guided timers that gi
 ## How it works
 
 1. After each run settles (`agent_settled`, the final idle point, after retries and queued follow-ups), the extension takes the last few user/assistant text messages from the active branch.
-2. A background model returns a timer decision: `start`, `postpone`, `keep` or `cancel`, plus `delay_seconds`. It answers by calling a `pacing_decision` tool whose parameters are the JSON schema. If a model replies in text instead, the extension parses JSON from that text as a fallback.
+2. A background model returns a timer decision: `start`, `postpone`, `keep` or `cancel`, plus `delay_seconds` and a short `reason`. It answers by calling a `pacing_decision` tool whose parameters are the JSON schema. If a model replies in text instead, the extension parses JSON from that text as a fallback.
 3. When the timer fires, the extension sends `[Time Passed: it is HH:MM:SS now.]` as a user message (`pi.sendUserMessage`). That starts a new turn, or is queued as a follow-up if the agent is busy.
 
 Only the latest pending context is kept; a request already in flight is not interrupted.
@@ -64,7 +64,6 @@ See [`config.example.json`](config.example.json). Every key is optional. The log
 | `pacer.recentMessages` | `8` | Recent user/assistant messages reviewed per decision |
 | `llmTimeout` | `180` | Background request timeout, in seconds |
 | `maxTokens` | `512` | Output cap for the background request |
-| `debug` | `false` | Ask for a `reason` in the decision and write DEBUG lines to the log |
 | `restoreOnStartup` | `true` | Restore an active timer from the session file on startup, resume and reload |
 | `carryAcrossSessions` | `false` | Hand the timer over to the next session on `/new`, `/resume` and `/fork` (TUI and RPC alike), so it follows the process instead of staying with one session. See [Session scope](#design-notes) |
 | `handoffTimeout` | `20` | With `carryAcrossSessions`, seconds a session switch waits for an in-flight decision before handing over the timer as it stands |
@@ -80,6 +79,7 @@ The `/pacing` command shows the current timer.
 ## Design notes
 
 - **Hook:** runs on `agent_settled`.
+- **Timer reason:** every decision carries a `reason`. On `start` and `postpone` it is stored with the timer (and persisted and handed over with it), and later decisions see it as `existing_timer.reason`, so a `keep` is checked against what the timer was set for rather than a bare deadline. `keep` leaves it as is; `cancel` clears it. `/pacing` shows it too.
 - **Structured output:** a tool call with constrained sampling (`strict: "prefer"`). The result is validated and `delay_seconds` is clamped to the configured range.
 - **Session scope:** one pi process runs one session at a time, so the timer belongs to that session. It is cleared on `/new`, `/resume`, `/fork`, `/reload` and quit, and a notification is skipped if the session has changed.
   With `carryAcrossSessions: true`, the timer follows the process instead: on `/new`, `/resume` and `/fork` (or the RPC `new_session`, `switch_session` and `fork` commands) it is handed to the next session, keeps its original deadline and is recorded there. The handed-over state wins over anything the resumed session had saved, including "no timer". If a decision is still running, the switch waits for it, up to `handoffTimeout` seconds; on timeout or error the request is dropped and the timer passes over as it stood. Handoff lives in memory: if pi exits after `/new` before the new session has any messages, that session is never written to disk and the timer survives only in the previous session file.
