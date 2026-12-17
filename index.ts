@@ -22,6 +22,7 @@ interface PacerConfig {
 	model?: { provider: string; id: string };
 	/** Seconds. */
 	llmTimeout: number;
+	/** Output cap for the background request. Thinking output counts toward it. */
 	maxTokens: number;
 	/** IANA time zone for clock times shown to the pacer and in notifications. Defaults to the system zone. */
 	timeZone?: string;
@@ -44,14 +45,15 @@ interface PacerConfig {
 
 const DEFAULT_CONFIG: PacerConfig = {
 	llmTimeout: 180,
-	maxTokens: 512,
+	// Thinking output counts toward this cap, so leave room for reasoning models before the tool call.
+	maxTokens: 8192,
 	restoreOnStartup: true,
-	carryAcrossSessions: false,
-	handoffTimeout: 20,
+	carryAcrossSessions: true,
+	handoffTimeout: 30,
 	logMaxLines: 1000,
 	pacer: {
-		durationMin: 300,
-		durationMax: 28800,
+		durationMin: 900,
+		durationMax: 50400,
 		recentMessages: 8,
 	},
 };
