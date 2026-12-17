@@ -5,10 +5,10 @@
  * should get its next opportunity to reach out. When the timer fires, a
  * "[Time Passed: ...]" user message is sent, which starts a new turn.
  *
- * Originally ported from the Hermes plugin (archived at tag hermes-v0.1.0).
+ * Originally ported from the Hermes plugin (archived at commit 91df099).
  */
 
-import { appendFileSync, existsSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -34,6 +34,8 @@ interface PacerConfig {
 	handoffTimeout: number;
 	/** Log file path. Defaults to pacing-agent.log next to the config file (or next to index.ts). Empty string disables logging. */
 	logFile?: string;
+	/** Lines kept in the log file (oldest are cut, with ~10% slack). 0 keeps everything. */
+	logMaxLines: number;
 	pacer: {
 		durationMin: number;
 		durationMax: number;
@@ -48,6 +50,7 @@ const DEFAULT_CONFIG: PacerConfig = {
 	restoreOnStartup: true,
 	carryAcrossSessions: false,
 	handoffTimeout: 20,
+	logMaxLines: 1000,
 	pacer: {
 		durationMin: 300,
 		durationMax: 28800,
@@ -90,14 +93,34 @@ function loadConfig(): { config: PacerConfig; path: string | null } {
 
 type Level = "DEBUG" | "INFO" | "WARNING" | "ERROR";
 
+/**
+ * Appends to the log and keeps it near maxLines: once it grows about 10% past
+ * the cap, the oldest lines are cut. The trim rewrites the file in place
+ * (no rename), so `tail -f` keeps following it.
+ */
+function makeLogWriter(file: string, maxLines: number) {
+	let count: number | undefined;
+	const slack = Math.max(1, Math.floor(maxLines / 10));
+	return (text: string) => {
+		appendFileSync(file, `${text}\n`);
+		if (maxLines <= 0) return;
+		count = count === undefined ? readFileSync(file, "utf-8").split("\n").length - 1 : count + text.split("\n").length;
+		if (count <= maxLines + slack) return;
+		const lines = readFileSync(file, "utf-8").split("\n").slice(0, -1).slice(-maxLines);
+		writeFileSync(file, `${lines.join("\n")}\n`);
+		count = lines.length;
+	};
+}
+
 function makeLogger(config: PacerConfig) {
+	const write = config.logFile ? makeLogWriter(config.logFile, config.logMaxLines) : undefined;
 	return (level: Level, msg: string, err?: unknown) => {
 		if (level === "DEBUG" && !config.debug) return;
-		if (!config.logFile) return;
+		if (!write) return;
 		let line = `${new Date().toISOString()} - ${level} - ${msg}`;
 		if (err !== undefined) line += ` :: ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`;
 		try {
-			appendFileSync(config.logFile, `${line}\n`);
+			write(line);
 		} catch {
 			// Logging must never break the agent.
 		}
