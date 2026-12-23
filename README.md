@@ -79,6 +79,7 @@ The `/pacing` command shows the current timer.
 ## Design notes
 
 - **Hook:** runs on `agent_settled`.
+- **Choosing the moment:** boundaries come first (explicit requests, sleep, do-not-disturb). Within them the prompt weighs three kinds of time in order: the agent's own time (how long the absence would feel to it), time shared with the user (their rhythm and what the user is doing), and event time (meals, waking, bedtime) as a fallback. With little evidence, such as in a new session, it starts from 1-3 hours. Unanswered contact lengthens the interval.
 - **Timer reason:** every decision carries a `reason`. On `start` and `postpone` it is stored with the timer (and persisted and handed over with it), and later decisions see it as `existing_timer.reason`, so a `keep` is checked against what the timer was set for rather than a bare deadline. `keep` leaves it as is; `cancel` clears it. `/pacing` shows it too.
 - **Structured output:** a tool call with constrained sampling (`strict: "prefer"`). The result is validated and `delay_seconds` is clamped to the configured range.
 - **Session scope:** one pi process runs one session at a time, so the timer belongs to that session. It is cleared on `/new`, `/resume`, `/fork`, `/reload` and quit, and a notification is skipped if the session has changed.
